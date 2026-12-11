@@ -11,4 +11,6 @@ object NativeEngine {
     external fun getLatencyMs(): Float
     external fun getBufferFrames(): Int
     external fun getSampleRate(): Int
+    external fun setBufferMultiplier(multiplier: Int): Int
+    external fun getDiagnostics(): String
 }
