@@ -24,12 +24,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,7 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -108,12 +117,27 @@ val PRESETS: List<Pair<String, Map<Int, Float>>> = listOf(
     )
 )
 
+private val Cyan = Color(0xFF18C8FF)
+private val CardBg = Color(0xFF151824)
+private val ToneFlowColors = darkColorScheme(
+    primary = Cyan,
+    onPrimary = Color(0xFF00212C),
+    secondary = Color(0xFF3D7BFF),
+    background = Color(0xFF0B0C12),
+    onBackground = Color(0xFFE8EAF2),
+    surface = Color(0xFF0B0C12),
+    onSurface = Color(0xFFE8EAF2),
+    surfaceVariant = Color(0xFF2A2F44),
+    onSurfaceVariant = Color(0xFFB9BFD3),
+    error = Color(0xFFFF5C5C)
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = ToneFlowColors) {
                 Surface(modifier = Modifier.fillMaxSize()) { MainScreen() }
             }
         }
@@ -179,14 +203,15 @@ fun MainScreen() {
         level = 0f
     }
 
+    Column(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
-            .fillMaxSize()
+            .weight(1f)
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("GuitarFX", style = MaterialTheme.typography.headlineMedium)
+        AppTitle()
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -231,7 +256,7 @@ fun MainScreen() {
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = CardBg)) {
             Column(Modifier.padding(16.dp)) {
                 Text("Input / Output", style = MaterialTheme.typography.titleMedium)
                 Knob("Input gain", P.IN_GAIN, params, setP, 0f, 4f, "", 2)
@@ -288,6 +313,31 @@ fun MainScreen() {
             )
         }
     }
+    Text(
+        "toneFLOW by A.Ginting",
+        fontSize = 11.sp,
+        textAlign = TextAlign.Center,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+    )
+    }
+}
+
+@Composable
+fun AppTitle() {
+    Text(
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.ExtraBold, fontStyle = FontStyle.Italic)) {
+                append("tone")
+            }
+            withStyle(SpanStyle(color = Cyan, fontWeight = FontWeight.ExtraBold, fontStyle = FontStyle.Italic)) {
+                append("FLOW")
+            }
+        },
+        fontSize = 30.sp
+    )
 }
 
 @Composable
@@ -318,7 +368,7 @@ fun FxCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val on = params[onId] > 0.5f
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = CardBg)) {
         Column(Modifier.padding(16.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
