@@ -3,6 +3,7 @@
 #include <oboe/Oboe.h>
 #include <atomic>
 #include <memory>
+#include <string>
 #include <vector>
 
 // Full-duplex passthrough: input stream is read inside the output callback.
@@ -18,6 +19,11 @@ public:
     int getBufferFrames() const { return bufferFrames_.load(); }
     int getSampleRate() const { return sampleRate_.load(); }
     bool isRunning() const { return running_.load(); }
+
+    // Set output buffer = multiplier x burst size. Returns new buffer size in frames, or -1.
+    int setBufferMultiplier(int multiplier);
+    // Human-readable report of what the device actually granted.
+    std::string getDiagnostics();
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream *stream,
                                           void *audioData,

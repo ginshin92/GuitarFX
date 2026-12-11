@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <string>
 #include "AudioEngine.h"
 
 static AudioEngine gEngine;
@@ -33,6 +34,17 @@ Java_com_ginting_guitarfx_NativeEngine_getBufferFrames(JNIEnv *, jobject) {
 JNIEXPORT jint JNICALL
 Java_com_ginting_guitarfx_NativeEngine_getSampleRate(JNIEnv *, jobject) {
     return gEngine.getSampleRate();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_ginting_guitarfx_NativeEngine_setBufferMultiplier(JNIEnv *, jobject, jint m) {
+    return gEngine.setBufferMultiplier(m);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ginting_guitarfx_NativeEngine_getDiagnostics(JNIEnv *env, jobject) {
+    std::string s = gEngine.getDiagnostics();
+    return env->NewStringUTF(s.c_str());
 }
 
 }

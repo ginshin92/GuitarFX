@@ -1,5 +1,6 @@
 #include "AudioEngine.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 static constexpr int32_t kMaxFrames = 4096;
@@ -68,6 +69,60 @@ float AudioEngine::getLatencyMs() {
     if (o) total += static_cast<float>(o.value());
     if (i) total += static_cast<float>(i.value());
     return total > 0.0f ? total : -1.0f;
+}
+
+int AudioEngine::setBufferMultiplier(int multiplier) {
+    if (!running_.load() || !outStream_) return -1;
+    multiplier = std::max(1, std::min(8, multiplier));
+    int32_t burst = outStream_->getFramesPerBurst();
+    auto r = outStream_->setBufferSizeInFrames(burst * multiplier);
+    int32_t now = r ? r.value() : outStream_->getBufferSizeInFrames();
+    bufferFrames_.store(now);
+    return now;
+}
+
+std::string AudioEngine::getDiagnostics() {
+    if (!running_.load() || !outStream_ || !inStream_) return "Not running";
+
+    char buf[900];
+    auto outLat = outStream_->calculateLatencyMillis();
+    auto inLat = inStream_->calculateLatencyMillis();
+    auto xr = outStream_->getXRunCount();
+
+    snprintf(buf, sizeof(buf),
+             "OUTPUT\n"
+             "  API: %s\n"
+             "  Perf mode: %s (asked LowLatency)\n"
+             "  Sharing: %s (asked Exclusive)\n"
+             "  Burst: %d | Buffer: %d | Capacity: %d frames\n"
+             "  Device id: %d | Rate: %d Hz\n"
+             "  Latency: %.1f ms | Underruns: %d\n"
+             "INPUT\n"
+             "  API: %s\n"
+             "  Perf mode: %s (asked LowLatency)\n"
+             "  Sharing: %s (asked Exclusive)\n"
+             "  Burst: %d | Buffer: %d frames\n"
+             "  Device id: %d | Preset: %s\n"
+             "  Latency: %.1f ms",
+             oboe::convertToText(outStream_->getAudioApi()),
+             oboe::convertToText(outStream_->getPerformanceMode()),
+             oboe::convertToText(outStream_->getSharingMode()),
+             outStream_->getFramesPerBurst(),
+             outStream_->getBufferSizeInFrames(),
+             outStream_->getBufferCapacityInFrames(),
+             outStream_->getDeviceId(),
+             outStream_->getSampleRate(),
+             outLat ? outLat.value() : -1.0,
+             xr ? xr.value() : -1,
+             oboe::convertToText(inStream_->getAudioApi()),
+             oboe::convertToText(inStream_->getPerformanceMode()),
+             oboe::convertToText(inStream_->getSharingMode()),
+             inStream_->getFramesPerBurst(),
+             inStream_->getBufferSizeInFrames(),
+             inStream_->getDeviceId(),
+             oboe::convertToText(inStream_->getInputPreset()),
+             inLat ? inLat.value() : -1.0);
+    return std::string(buf);
 }
 
 oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
