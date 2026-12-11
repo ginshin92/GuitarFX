@@ -7,7 +7,8 @@ object NativeEngine {
 
     external fun start(): Boolean
     external fun stop()
-    external fun setGain(gain: Float)
+    external fun setParam(id: Int, value: Float)
+    external fun getInputLevel(): Float
     external fun getLatencyMs(): Float
     external fun getBufferFrames(): Int
     external fun getSampleRate(): Int
