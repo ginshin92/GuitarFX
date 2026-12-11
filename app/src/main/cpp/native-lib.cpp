@@ -17,8 +17,13 @@ Java_com_ginting_guitarfx_NativeEngine_stop(JNIEnv *, jobject) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_ginting_guitarfx_NativeEngine_setGain(JNIEnv *, jobject, jfloat g) {
-    gEngine.setGain(g);
+Java_com_ginting_guitarfx_NativeEngine_setParam(JNIEnv *, jobject, jint id, jfloat v) {
+    gEngine.setParam(id, v);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_ginting_guitarfx_NativeEngine_getInputLevel(JNIEnv *, jobject) {
+    return gEngine.getInputLevel();
 }
 
 JNIEXPORT jfloat JNICALL

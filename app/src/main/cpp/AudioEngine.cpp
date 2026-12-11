@@ -1,9 +1,39 @@
 #include "AudioEngine.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 static constexpr int32_t kMaxFrames = 4096;
+
+namespace {
+struct OutCfg {
+    oboe::AudioFormat fmt;
+    oboe::Usage usage;
+    const char *name;
+};
+// Some devices only grant the fast (low latency) path for certain format/usage combos.
+const OutCfg kCfgs[] = {
+    {oboe::AudioFormat::Float, oboe::Usage::Game, "Float/Game"},
+    {oboe::AudioFormat::I16, oboe::Usage::Game, "I16/Game"},
+    {oboe::AudioFormat::I16, oboe::Usage::Media, "I16/Media"},
+    {oboe::AudioFormat::Float, oboe::Usage::Media, "Float/Media"},
+};
+
+oboe::Result openOutput(const OutCfg &c, oboe::AudioStreamDataCallback *cb,
+                        std::shared_ptr<oboe::AudioStream> &out) {
+    oboe::AudioStreamBuilder b;
+    b.setDirection(oboe::Direction::Output)
+        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        ->setSharingMode(oboe::SharingMode::Exclusive)
+        ->setFormat(c.fmt)
+        ->setChannelCount(oboe::ChannelCount::Stereo)
+        ->setUsage(c.usage)
+        ->setContentType(oboe::ContentType::Music)
+        ->setDataCallback(cb);
+    return b.openStream(out);
+}
+}  // namespace
 
 bool AudioEngine::start() {
     if (running_.load()) return true;
@@ -11,18 +41,31 @@ bool AudioEngine::start() {
     inBuf_.assign(kMaxFrames, 0.0f);
     flushed_ = false;
 
-    // Output stream first (it drives the callback)
-    oboe::AudioStreamBuilder outB;
-    outB.setDirection(oboe::Direction::Output)
-        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-        ->setSharingMode(oboe::SharingMode::Exclusive)
-        ->setFormat(oboe::AudioFormat::Float)
-        ->setChannelCount(oboe::ChannelCount::Stereo)
-        ->setUsage(oboe::Usage::Media)
-        ->setDataCallback(this);
-    if (outB.openStream(outStream_) != oboe::Result::OK) return false;
+    // Ask the system to allow MMAP (fast path) where it can. Harmless if unsupported.
+    oboe::OboeExtensions::setMMapEnabled(true);
+
+    // Output stream first (it drives the callback). Try several configs and
+    // keep the first one the device actually grants as LowLatency.
+    bool gotFast = false;
+    for (const OutCfg &c : kCfgs) {
+        std::shared_ptr<oboe::AudioStream> s;
+        if (openOutput(c, this, s) != oboe::Result::OK) continue;
+        if (s->getPerformanceMode() == oboe::PerformanceMode::LowLatency) {
+            outStream_ = s;
+            cfgName_ = c.name;
+            gotFast = true;
+            break;
+        }
+        s->close();
+    }
+    if (!gotFast) {
+        if (openOutput(kCfgs[0], this, outStream_) != oboe::Result::OK) return false;
+        cfgName_ = "none got LowLatency";
+    }
+    outIsFloat_ = (outStream_->getFormat() == oboe::AudioFormat::Float);
 
     int32_t sr = outStream_->getSampleRate();
+    chain_.prepare(static_cast<float>(sr));
 
     // Input stream: same sample rate, mono, unprocessed (no AGC / noise suppression)
     oboe::AudioStreamBuilder inB;
@@ -84,14 +127,16 @@ int AudioEngine::setBufferMultiplier(int multiplier) {
 std::string AudioEngine::getDiagnostics() {
     if (!running_.load() || !outStream_ || !inStream_) return "Not running";
 
-    char buf[900];
+    char buf[1400];
     auto outLat = outStream_->calculateLatencyMillis();
     auto inLat = inStream_->calculateLatencyMillis();
     auto xr = outStream_->getXRunCount();
 
     snprintf(buf, sizeof(buf),
+             "CONFIG: %s\n"
+             "MMAP supported: %s | used out: %s, in: %s\n"
              "OUTPUT\n"
-             "  API: %s\n"
+             "  API: %s | Format: %s\n"
              "  Perf mode: %s (asked LowLatency)\n"
              "  Sharing: %s (asked Exclusive)\n"
              "  Burst: %d | Buffer: %d | Capacity: %d frames\n"
@@ -104,7 +149,12 @@ std::string AudioEngine::getDiagnostics() {
              "  Burst: %d | Buffer: %d frames\n"
              "  Device id: %d | Preset: %s\n"
              "  Latency: %.1f ms",
+             cfgName_.c_str(),
+             oboe::OboeExtensions::isMMapSupported() ? "yes" : "no",
+             oboe::OboeExtensions::isMMapUsed(outStream_.get()) ? "yes" : "no",
+             oboe::OboeExtensions::isMMapUsed(inStream_.get()) ? "yes" : "no",
              oboe::convertToText(outStream_->getAudioApi()),
+             oboe::convertToText(outStream_->getFormat()),
              oboe::convertToText(outStream_->getPerformanceMode()),
              oboe::convertToText(outStream_->getSharingMode()),
              outStream_->getFramesPerBurst(),
@@ -128,12 +178,15 @@ std::string AudioEngine::getDiagnostics() {
 oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
                                                    void *audioData,
                                                    int32_t numFrames) {
-    auto *out = static_cast<float *>(audioData);
-    const int32_t frames = std::min(numFrames, kMaxFrames);
     const int32_t outCh = stream->getChannelCount();
+    const int32_t frames = std::min(numFrames, kMaxFrames);
+    const bool isFloat = outIsFloat_;
+    auto *outF = static_cast<float *>(audioData);
+    auto *outS = static_cast<int16_t *>(audioData);
 
     if (!inStream_) {
-        std::memset(out, 0, sizeof(float) * numFrames * outCh);
+        std::memset(audioData, 0,
+                    (isFloat ? sizeof(float) : sizeof(int16_t)) * numFrames * outCh);
         return oboe::DataCallbackResult::Continue;
     }
 
@@ -154,15 +207,32 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
         std::memset(inBuf_.data() + got, 0, sizeof(float) * (frames - got));
     }
 
-    const float g = gain_.load(std::memory_order_relaxed);
+    float p[fx::P_COUNT];
+    for (int i = 0; i < fx::P_COUNT; ++i) p[i] = params_[i].load(std::memory_order_relaxed);
+    chain_.setParams(p);
+
+    float blockPeak = 0.0f;
     for (int32_t i = 0; i < frames; ++i) {
-        float s = inBuf_[i] * g;
-        // --- effects chain goes here (gate -> drive -> EQ -> delay -> reverb -> cab) ---
-        s = std::max(-1.0f, std::min(1.0f, s));  // hard safety clip
-        for (int32_t c = 0; c < outCh; ++c) out[i * outCh + c] = s;
+        const float in = inBuf_[i];
+        const float a = in < 0.0f ? -in : in;
+        if (a > blockPeak) blockPeak = a;
+
+        float outL, outR;
+        chain_.process(in, outL, outR);
+        outL = std::max(-1.0f, std::min(1.0f, outL));  // hard safety clip
+        outR = std::max(-1.0f, std::min(1.0f, outR));
+
+        for (int32_t c = 0; c < outCh; ++c) {
+            const float v = (c == 0) ? outL : (c == 1 ? outR : 0.5f * (outL + outR));
+            if (isFloat) outF[i * outCh + c] = v;
+            else outS[i * outCh + c] = static_cast<int16_t>(v * 32767.0f);
+        }
     }
+    if (blockPeak > inPeak_.load(std::memory_order_relaxed)) inPeak_.store(blockPeak, std::memory_order_relaxed);
     if (frames < numFrames) {
-        std::memset(out + frames * outCh, 0, sizeof(float) * (numFrames - frames) * outCh);
+        const size_t sz = isFloat ? sizeof(float) : sizeof(int16_t);
+        std::memset(static_cast<char *>(audioData) + sz * frames * outCh, 0,
+                    sz * (numFrames - frames) * outCh);
     }
     return oboe::DataCallbackResult::Continue;
 }
