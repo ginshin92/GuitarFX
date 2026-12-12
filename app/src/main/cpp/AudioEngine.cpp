@@ -66,6 +66,11 @@ bool AudioEngine::start() {
 
     int32_t sr = outStream_->getSampleRate();
     chain_.prepare(static_cast<float>(sr));
+    sr_ = static_cast<float>(sr);
+    mixer_.prepare(sr_);
+    recDelayMax_ = static_cast<int>(0.6f * sr_);
+    recDelay_.init(recDelayMax_);
+    playing_.store(false);
 
     // Input stream: same sample rate, mono, unprocessed (no AGC / noise suppression)
     oboe::AudioStreamBuilder inB;
@@ -100,6 +105,8 @@ bool AudioEngine::start() {
 
 void AudioEngine::stop() {
     running_.store(false);
+    recording_.store(false);
+    playing_.store(false);
     if (outStream_) { outStream_->stop(); outStream_->close(); outStream_.reset(); }
     if (inStream_)  { inStream_->stop();  inStream_->close();  inStream_.reset(); }
 }
@@ -175,6 +182,73 @@ std::string AudioEngine::getDiagnostics() {
     return std::string(buf);
 }
 
+// ---------------------------------------------------------------------------
+// Backing track loading (non-realtime thread)
+// ---------------------------------------------------------------------------
+bool AudioEngine::backingBegin(int sampleRate, int channels, int expectedFrames) {
+    if (sampleRate <= 0 || channels <= 0) return false;
+    staging_ = std::make_unique<bk::Track>();
+    staging_->rate = sampleRate;
+    staging_->frames = 0;
+    backCh_ = channels;
+    backMaxFrames_ = static_cast<int64_t>(15) * 60 * sampleRate;  // 15 minutes max
+    const int64_t want = std::min<int64_t>(std::max(expectedFrames, 0), backMaxFrames_);
+    staging_->pcm.reserve(static_cast<size_t>(want) * 2);
+    return true;
+}
+
+bool AudioEngine::backingAppend(const int16_t *d, int count) {
+    if (!staging_ || backCh_ <= 0 || count <= 0) return false;
+    const int ch = backCh_;
+    const int nFrames = count / ch;
+    if (staging_->frames + nFrames > backMaxFrames_) return false;
+    auto &pcm = staging_->pcm;
+    const size_t base = pcm.size();
+    pcm.resize(base + static_cast<size_t>(nFrames) * 2);
+    for (int i = 0; i < nFrames; ++i) {
+        const int16_t l = d[i * ch];
+        const int16_t r = ch >= 2 ? d[i * ch + 1] : l;
+        pcm[base + static_cast<size_t>(i) * 2] = l;
+        pcm[base + static_cast<size_t>(i) * 2 + 1] = r;
+    }
+    staging_->frames += nFrames;
+    return true;
+}
+
+float AudioEngine::backingEnd() {
+    if (!staging_ || staging_->frames < 2) {
+        staging_.reset();
+        return 0.0f;
+    }
+    const float duration = static_cast<float>(staging_->frames) / static_cast<float>(staging_->rate);
+    playing_.store(false);
+    bk::Track *fresh = staging_.release();
+    bk::Track *old = track_.exchange(fresh, std::memory_order_acq_rel);
+    // The audio thread may still be reading `old` for a moment, so free it only
+    // two loads from now.
+    delete retired_[retiredIdx_];
+    retired_[retiredIdx_] = old;
+    retiredIdx_ ^= 1;
+    return duration;
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+int AudioEngine::recordStart() {
+    if (!running_.load() || recording_.load()) return 0;
+    const int sr = sampleRate_.load();
+    if (sr <= 0) return 0;
+    ring_.init(static_cast<size_t>(sr) * 20);  // 20 s of headroom for the writer thread
+    recording_.store(true, std::memory_order_release);
+    return sr;
+}
+
+int AudioEngine::recordRead(int16_t *out, int maxFrames) {
+    if (maxFrames <= 0) return 0;
+    return static_cast<int>(ring_.pop(out, static_cast<size_t>(maxFrames)));
+}
+
 oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
                                                    void *audioData,
                                                    int32_t numFrames) {
@@ -211,16 +285,47 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
     for (int i = 0; i < fx::P_COUNT; ++i) p[i] = params_[i].load(std::memory_order_relaxed);
     chain_.setParams(p);
 
+    // Backing track and recording settings, read once per block.
+    mixer_.setTrack(track_.load(std::memory_order_acquire));
+    const double seekTo = seekReq_.exchange(-1.0, std::memory_order_acq_rel);
+    if (seekTo >= 0.0) mixer_.seek(seekTo);
+    const bool play = playing_.load(std::memory_order_relaxed);
+    const float backVol = ctl_[C_BACK_VOL].load(std::memory_order_relaxed);
+    const float offsetMs = ctl_[C_REC_OFFSET_MS].load(std::memory_order_relaxed);
+    const bool recBacking = ctl_[C_REC_BACKING].load(std::memory_order_relaxed) > 0.5f;
+    const bool rec = recording_.load(std::memory_order_acquire);
+    int delayFrames = static_cast<int>(offsetMs * 0.001f * sr_);
+    delayFrames = std::max(0, std::min(delayFrames, recDelayMax_));
+
     float blockPeak = 0.0f;
     for (int32_t i = 0; i < frames; ++i) {
         const float in = inBuf_[i];
         const float a = in < 0.0f ? -in : in;
         if (a > blockPeak) blockPeak = a;
 
-        float outL, outR;
-        chain_.process(in, outL, outR);
-        outL = std::max(-1.0f, std::min(1.0f, outL));  // hard safety clip
-        outR = std::max(-1.0f, std::min(1.0f, outR));
+        // Guitar through the effects chain.
+        float gL, gR;
+        chain_.process(in, gL, gR);
+
+        // Backing track: mixed after the effects, so it is never processed by them.
+        float bL, bR;
+        mixer_.next(play, backVol, bL, bR);
+
+        // Recording: the backing track is delayed by the sync offset so it lines up
+        // with the guitar, which reaches the recording later than the backing track.
+        float dL, dR;
+        recDelay_.process(bL, bR, delayFrames, dL, dR);
+        if (rec) {
+            float rl = gL + (recBacking ? dL : 0.0f);
+            float rr = gR + (recBacking ? dR : 0.0f);
+            rl = std::max(-1.0f, std::min(1.0f, rl));
+            rr = std::max(-1.0f, std::min(1.0f, rr));
+            ring_.push(static_cast<int16_t>(rl * 32767.0f), static_cast<int16_t>(rr * 32767.0f));
+        }
+
+        // What you hear in the headphones.
+        const float outL = std::max(-1.0f, std::min(1.0f, gL + bL));  // hard safety clip
+        const float outR = std::max(-1.0f, std::min(1.0f, gR + bR));
 
         for (int32_t c = 0; c < outCh; ++c) {
             const float v = (c == 0) ? outL : (c == 1 ? outR : 0.5f * (outL + outR));
@@ -228,6 +333,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream *stream,
             else outS[i * outCh + c] = static_cast<int16_t>(v * 32767.0f);
         }
     }
+    posSec_.store(mixer_.positionSec(), std::memory_order_relaxed);
+    if (mixer_.takeFinished()) playing_.store(false, std::memory_order_relaxed);
     if (blockPeak > inPeak_.load(std::memory_order_relaxed)) inPeak_.store(blockPeak, std::memory_order_relaxed);
     if (frames < numFrames) {
         const size_t sz = isFloat ? sizeof(float) : sizeof(int16_t);
