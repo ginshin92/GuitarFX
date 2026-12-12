@@ -1,7 +1,9 @@
 package com.ginting.guitarfx
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -9,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -90,35 +91,8 @@ val DEFAULTS: List<Float> = listOf(
     0f, 0.5f, 0.25f
 )
 
-// Presets only override what they list; everything else goes back to default.
-// Input gain and master volume are left alone.
-val PRESETS: List<Pair<String, Map<Int, Float>>> = listOf(
-    "Clean" to mapOf(
-        P.EQ_ON to 1f, P.EQ_BASS to 2f, P.EQ_TREBLE to 2f,
-        P.REVERB_ON to 1f, P.REVERB_SIZE to 0.4f, P.REVERB_MIX to 0.15f
-    ),
-    "Crunch" to mapOf(
-        P.GATE_ON to 1f, P.GATE_THR to -55f,
-        P.DRIVE_ON to 1f, P.DRIVE_AMT to 0.45f, P.DRIVE_TONE to 0.55f, P.DRIVE_LEVEL to 0.35f,
-        P.EQ_ON to 1f, P.EQ_BASS to 2f, P.EQ_MID to 1f, P.EQ_TREBLE to 1f,
-        P.REVERB_ON to 1f, P.REVERB_SIZE to 0.35f, P.REVERB_MIX to 0.15f
-    ),
-    "Lead" to mapOf(
-        P.GATE_ON to 1f, P.GATE_THR to -50f,
-        P.DRIVE_ON to 1f, P.DRIVE_AMT to 0.8f, P.DRIVE_TONE to 0.6f, P.DRIVE_LEVEL to 0.4f,
-        P.EQ_ON to 1f, P.EQ_MID to 3f, P.EQ_TREBLE to 2f,
-        P.DELAY_ON to 1f, P.DELAY_TIME to 380f, P.DELAY_FB to 0.35f, P.DELAY_MIX to 0.25f,
-        P.REVERB_ON to 1f, P.REVERB_SIZE to 0.5f, P.REVERB_MIX to 0.2f
-    ),
-    "Ambient" to mapOf(
-        P.EQ_ON to 1f, P.EQ_BASS to 1f, P.EQ_TREBLE to 3f,
-        P.DELAY_ON to 1f, P.DELAY_TIME to 500f, P.DELAY_FB to 0.5f, P.DELAY_MIX to 0.4f,
-        P.REVERB_ON to 1f, P.REVERB_SIZE to 0.85f, P.REVERB_MIX to 0.45f
-    )
-)
-
 private val Cyan = Color(0xFF18C8FF)
-private val CardBg = Color(0xFF151824)
+val CardBg = Color(0xFF151824)
 private val ToneFlowColors = darkColorScheme(
     primary = Cyan,
     onPrimary = Color(0xFF00212C),
@@ -142,53 +116,73 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    override fun onStop() {
-        super.onStop()
-        NativeEngine.stop()
-    }
 }
 
 @Composable
 fun MainScreen() {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val params = remember { mutableStateListOf<Float>().apply { addAll(DEFAULTS) } }
-    var running by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Stopped") }
+    val params = remember {
+        mutableStateListOf<Float>().apply { addAll(PresetStore.loadCurrent(ctx) ?: DEFAULTS) }
+    }
+    var running by remember { mutableStateOf(NativeEngine.isRunning()) }
+    var status by remember {
+        mutableStateOf(if (NativeEngine.isRunning()) "Running" else "Stopped")
+    }
     var latency by remember { mutableStateOf(-1f) }
     var level by remember { mutableStateOf(0f) }
     var showDiag by remember { mutableStateOf(false) }
     var diag by remember { mutableStateOf("") }
+    var dirty by remember { mutableStateOf(0) }
 
     val setP: (Int, Float) -> Unit = { id, v ->
         params[id] = v
         NativeEngine.setParam(id, v)
+        dirty++
     }
 
-    // Push the UI state to the engine once when the screen opens.
+    // Push the saved knob positions to the engine once when the screen opens.
     LaunchedEffect(Unit) {
         for (i in 0 until P.COUNT) NativeEngine.setParam(i, params[i])
     }
 
+    // Save the knob positions shortly after the last change.
+    LaunchedEffect(dirty) {
+        if (dirty > 0) {
+            delay(600)
+            PresetStore.saveCurrent(ctx, params.toList())
+        }
+    }
+
+    fun hasMic(): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
     fun startEngine() {
+        ContextCompat.startForegroundService(ctx, Intent(ctx, AudioService::class.java))
         if (NativeEngine.start()) {
             running = true
             status = "Running"
         } else {
+            ctx.stopService(Intent(ctx, AudioService::class.java))
             running = false
             status = "Failed to open audio streams"
         }
     }
 
     val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startEngine() else status = "Microphone permission denied"
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        if (hasMic()) startEngine() else status = "Microphone permission denied"
     }
 
     LaunchedEffect(running, showDiag) {
         var tick = 0
         while (running) {
+            if (!NativeEngine.isRunning()) {
+                running = false
+                status = "Stopped"
+                break
+            }
             val peak = NativeEngine.getInputLevel()
             val db = if (peak > 0.0001f) 20f * log10(peak) else -90f
             val shown = ((db + 60f) / 60f).coerceIn(0f, 1f)
@@ -204,124 +198,136 @@ fun MainScreen() {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-    Column(
-        modifier = Modifier
-            .weight(1f)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        AppTitle()
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Button(onClick = {
-                if (running) {
-                    NativeEngine.stop()
-                    running = false
-                    status = "Stopped"
-                } else {
-                    val has = ContextCompat.checkSelfPermission(
-                        ctx, Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (has) startEngine() else permLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }) { Text(if (running) "Stop" else "Start") }
+            AppTitle()
 
-            Column {
-                Text(status, fontSize = 13.sp)
-                if (running) {
-                    Text(
-                        if (latency > 0f) "Latency ~${"%.0f".format(latency)} ms" else "Latency n/a",
-                        fontSize = 13.sp
-                    )
-                }
-            }
-        }
-
-        Text("Input level (keep it out of the red)", fontSize = 12.sp)
-        LevelMeter(level)
-
-        Text("Presets", style = MaterialTheme.typography.titleSmall)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            for ((name, over) in PRESETS) {
-                OutlinedButton(onClick = {
-                    for (i in 2 until P.COUNT) setP(i, over[i] ?: DEFAULTS[i])
-                }) { Text(name) }
-            }
-        }
-
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = CardBg)) {
-            Column(Modifier.padding(16.dp)) {
-                Text("Input / Output", style = MaterialTheme.typography.titleMedium)
-                Knob("Input gain", P.IN_GAIN, params, setP, 0f, 4f, "", 2)
-                Knob("Master volume", P.MASTER, params, setP, 0f, 2f, "", 2)
-            }
-        }
-
-        FxCard("Noise Gate", P.GATE_ON, params, setP) {
-            Knob("Threshold", P.GATE_THR, params, setP, -80f, -20f, " dB", 0)
-        }
-
-        FxCard("Overdrive", P.DRIVE_ON, params, setP) {
-            Knob("Drive", P.DRIVE_AMT, params, setP, 0f, 1f, "", 2)
-            Knob("Tone", P.DRIVE_TONE, params, setP, 0f, 1f, "", 2)
-            Knob("Level", P.DRIVE_LEVEL, params, setP, 0f, 1f, "", 2)
-        }
-
-        FxCard("EQ", P.EQ_ON, params, setP) {
-            Knob("Bass", P.EQ_BASS, params, setP, -12f, 12f, " dB", 1)
-            Knob("Mid", P.EQ_MID, params, setP, -12f, 12f, " dB", 1)
-            Knob("Treble", P.EQ_TREBLE, params, setP, -12f, 12f, " dB", 1)
-        }
-
-        FxCard("Delay", P.DELAY_ON, params, setP) {
-            Knob("Time", P.DELAY_TIME, params, setP, 40f, 1000f, " ms", 0)
-            Knob("Feedback", P.DELAY_FB, params, setP, 0f, 0.88f, "", 2)
-            Knob("Mix", P.DELAY_MIX, params, setP, 0f, 1f, "", 2)
-        }
-
-        FxCard("Reverb", P.REVERB_ON, params, setP) {
-            Knob("Size", P.REVERB_SIZE, params, setP, 0f, 1f, "", 2)
-            Knob("Mix", P.REVERB_MIX, params, setP, 0f, 1f, "", 2)
-        }
-
-        OutlinedButton(onClick = { showDiag = !showDiag }) {
-            Text(if (showDiag) "Hide audio diagnostics" else "Show audio diagnostics")
-        }
-        if (showDiag) {
-            if (running) {
-                Text("Output buffer size (x burst):", fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (m in listOf(1, 2, 3, 4)) {
-                        OutlinedButton(onClick = { NativeEngine.setBufferMultiplier(m) }) {
-                            Text("${m}x")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Button(onClick = {
+                    if (running) {
+                        NativeEngine.stop()
+                        ctx.stopService(Intent(ctx, AudioService::class.java))
+                        running = false
+                        status = "Stopped"
+                    } else {
+                        val needed = mutableListOf<String>()
+                        if (!hasMic()) needed.add(Manifest.permission.RECORD_AUDIO)
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            ContextCompat.checkSelfPermission(
+                                ctx, Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            needed.add(Manifest.permission.POST_NOTIFICATIONS)
                         }
+                        if (needed.isEmpty()) startEngine()
+                        else permLauncher.launch(needed.toTypedArray())
+                    }
+                }) { Text(if (running) "Stop" else "Start") }
+
+                Column {
+                    Text(status, fontSize = 13.sp)
+                    if (running) {
+                        Text(
+                            if (latency > 0f) "Latency ~${"%.0f".format(latency)} ms" else "Latency n/a",
+                            fontSize = 13.sp
+                        )
                     }
                 }
-                Text("Crackling? Use a larger value.", fontSize = 12.sp)
             }
-            Text(
-                if (diag.isEmpty()) "Press Start to see diagnostics." else diag,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp
+
+            Text("Input level (keep it out of the red)", fontSize = 12.sp)
+            LevelMeter(level)
+
+            PresetPanel(
+                current = params,
+                onApplyMap = { over ->
+                    for (i in 2 until P.COUNT) setP(i, over[i] ?: DEFAULTS[i])
+                },
+                onApplyValues = { values ->
+                    for (i in 2 until P.COUNT) setP(i, values[i])
+                }
             )
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = CardBg)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Input / Output", style = MaterialTheme.typography.titleMedium)
+                    Knob("Input gain", P.IN_GAIN, params, setP, 0f, 4f, "", 2)
+                    Knob("Master volume", P.MASTER, params, setP, 0f, 2f, "", 2)
+                }
+            }
+
+            BackingCard(running = running)
+
+            FxCard("Noise Gate", P.GATE_ON, params, setP) {
+                Knob("Threshold", P.GATE_THR, params, setP, -80f, -20f, " dB", 0)
+            }
+
+            FxCard("Overdrive", P.DRIVE_ON, params, setP) {
+                Knob("Drive", P.DRIVE_AMT, params, setP, 0f, 1f, "", 2)
+                Knob("Tone", P.DRIVE_TONE, params, setP, 0f, 1f, "", 2)
+                Knob("Level", P.DRIVE_LEVEL, params, setP, 0f, 1f, "", 2)
+            }
+
+            FxCard("EQ", P.EQ_ON, params, setP) {
+                Knob("Bass", P.EQ_BASS, params, setP, -12f, 12f, " dB", 1)
+                Knob("Mid", P.EQ_MID, params, setP, -12f, 12f, " dB", 1)
+                Knob("Treble", P.EQ_TREBLE, params, setP, -12f, 12f, " dB", 1)
+            }
+
+            FxCard("Delay", P.DELAY_ON, params, setP) {
+                Knob("Time", P.DELAY_TIME, params, setP, 40f, 1000f, " ms", 0)
+                Knob("Feedback", P.DELAY_FB, params, setP, 0f, 0.88f, "", 2)
+                Knob("Mix", P.DELAY_MIX, params, setP, 0f, 1f, "", 2)
+                TapTempo { ms -> setP(P.DELAY_TIME, ms.coerceIn(40f, 1000f)) }
+            }
+
+            FxCard("Reverb", P.REVERB_ON, params, setP) {
+                Knob("Size", P.REVERB_SIZE, params, setP, 0f, 1f, "", 2)
+                Knob("Mix", P.REVERB_MIX, params, setP, 0f, 1f, "", 2)
+            }
+
+            OutlinedButton(onClick = { showDiag = !showDiag }) {
+                Text(if (showDiag) "Hide audio diagnostics" else "Show audio diagnostics")
+            }
+            if (showDiag) {
+                if (running) {
+                    Text("Output buffer size (x burst):", fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (m in listOf(1, 2, 3, 4)) {
+                            OutlinedButton(onClick = { NativeEngine.setBufferMultiplier(m) }) {
+                                Text("${m}x")
+                            }
+                        }
+                    }
+                    Text("Crackling? Use a larger value.", fontSize = 12.sp)
+                }
+                Text(
+                    if (diag.isEmpty()) "Press Start to see diagnostics." else diag,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            }
         }
-    }
-    Text(
-        "toneFLOW by A.Ginting",
-        fontSize = 11.sp,
-        textAlign = TextAlign.Center,
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp)
-    )
+        Text(
+            "toneFLOW by A.Ginting",
+            fontSize = 11.sp,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+        )
     }
 }
 
@@ -329,12 +335,20 @@ fun MainScreen() {
 fun AppTitle() {
     Text(
         buildAnnotatedString {
-            withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.ExtraBold, fontStyle = FontStyle.Italic)) {
-                append("tone")
-            }
-            withStyle(SpanStyle(color = Cyan, fontWeight = FontWeight.ExtraBold, fontStyle = FontStyle.Italic)) {
-                append("FLOW")
-            }
+            withStyle(
+                SpanStyle(
+                    color = Color.White,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontStyle = FontStyle.Italic
+                )
+            ) { append("tone") }
+            withStyle(
+                SpanStyle(
+                    color = Cyan,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontStyle = FontStyle.Italic
+                )
+            ) { append("FLOW") }
         },
         fontSize = 30.sp
     )
@@ -368,7 +382,10 @@ fun FxCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val on = params[onId] > 0.5f
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = CardBg)) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = CardBg)
+    ) {
         Column(Modifier.padding(16.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
